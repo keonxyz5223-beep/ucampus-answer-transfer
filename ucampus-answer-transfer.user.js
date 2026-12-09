@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 · 我的答案搬运助手
 // @namespace    local.ucampus.answer-transfer
-// @version      0.4.18
+// @version      0.4.20
 // @description  按本人整理的答案填写当前练习，并点击页面上的提交节点。只填已给出的答案。
 // @match        https://uai.unipus.cn/*
 // @match        https://ucontent.unipus.cn/*
@@ -20,7 +20,7 @@
 
 (() => {
   'use strict';
-  const SCRIPT_VERSION = '0.4.18';
+  const SCRIPT_VERSION = '0.4.20';
   const RELEASE_METADATA_URL = 'https://dl.keon5223.xyz/api/version/ucampus';
   const DOWNLOAD_PORTAL_URL = 'https://dl.keon5223.xyz/download?software=ucampus';
   // 由官网下载服务为每次授权安装替换；公开仓库只含占位符，不含真实凭据。
@@ -485,6 +485,22 @@
   function taskBodyPath(taskPath) {
     const path = taskPath || [];
     return isUnitToken(path[0]) ? path.slice(1) : path.slice();
+  }
+  function taskLocationLabel(book, unit) {
+    const name = String(book || '').trim();
+    const number = Number(unit);
+    if (!name || !Number.isInteger(number) || number < 1) return '';
+    return name + ' · Unit ' + number;
+  }
+  function repairQueue(tasks, book, failures) {
+    const name = bookName(book);
+    const failed = failures && typeof failures === 'object' && !Array.isArray(failures) ? failures : {};
+    return (Array.isArray(tasks) ? tasks : []).flatMap((task, index) => {
+      if (!task || taskBook(task) !== name) return [];
+      const hit = failed[taskKey(task.path, task.book)];
+      if (!hit) return [];
+      return [{ index, reason: String(hit.reason || hit || '跳转未找到').trim().slice(0, 80) }];
+    });
   }
   function unitCompatible(menuPath, taskPath) {
     const taskUnit = isUnitToken((taskPath || [])[0]) ? unitNumberFrom(taskPath[0]) : '';
@@ -1813,9 +1829,36 @@
     }).join('\n');
     return task.answers.map((answer, index) => (index + 1) + '. ' + answer).join('\n');
   }
+  function activityLogLine(item) {
+    if (!item || typeof item.time !== 'string' || !/^\d{1,2}:\d{2}:\d{2}$/.test(item.time) || typeof item.message !== 'string' || !item.message.trim()) return '';
+    const parsed = item.at ? Date.parse(item.at) : NaN;
+    const date = Number.isNaN(parsed) ? '' : new Date(parsed).toLocaleDateString('sv-SE') + ' ';
+    return date + item.time + '  ' + item.message.trim().slice(0, 160);
+  }
+  function activityLogFileName(line) {
+    const match = /^(\d{4}-\d{2}-\d{2}) /.exec(String(line || ''));
+    return 'U校园操作日志-' + (match ? match[1] : '未标日期') + '.txt';
+  }
+  function nextSessionLog(previous, windowEntries, entry, now, gapMs, limit) {
+    const stamp = Number.isFinite(now) ? now : 0;
+    const max = limit > 0 ? Math.floor(limit) : 700;
+    const gap = gapMs > 0 ? gapMs : 0;
+    const usable = item => item && typeof item.time === 'string' && typeof item.message === 'string';
+    const recent = item => {
+      const at = Date.parse(item?.at || '');
+      return Number.isFinite(at) && stamp - at <= gap;
+    };
+    const fresh = !previous || typeof previous.updatedAt !== 'number' || !Number.isFinite(previous.updatedAt) || stamp - previous.updatedAt > gap;
+    let entries = fresh
+      ? (Array.isArray(windowEntries) ? windowEntries : []).filter(item => usable(item) && recent(item))
+      : (Array.isArray(previous.entries) ? previous.entries : []).filter(usable);
+    if (usable(entry) && !entries.includes(entry)) entries.push(entry);
+    if (entries.length > max) entries = entries.slice(entries.length - max);
+    return { updatedAt: stamp, entries };
+  }
   // 允许离线验证答案格式，不在 Node 环境启动页面界面。
   if (typeof document === 'undefined') {
-    if (typeof module !== 'undefined') module.exports = { normalize, fingerprint, validateAnswers, compactLabel, suggestTasks, alignedMenuPath, answeredMenuFlags, menuAlignment, nextMenuJump, navigationPath, taskKey, unitCompatible, validateCourseImport, planSequenceMoves, groupCourseTasks, formatTaskAnswers, correctionDetails, accountRecord, accountFromHomeFields, accountFromHomeState, accountFromPlayer, compareVersions, installationDownloadUrl, parseReleaseMetadata, isRateLimitNotice, createSubmitProtection, buildAutoPlan, executeTimedPlan, buildRepeatPlan, executeRepeatPlan, fillWhenPageReady, isUnreadPage, bookName, taskBook, CONFIRMED_BOOKS, COURSE_TASKS };
+    if (typeof module !== 'undefined') module.exports = { normalize, fingerprint, validateAnswers, compactLabel, suggestTasks, alignedMenuPath, answeredMenuFlags, menuAlignment, nextMenuJump, navigationPath, taskKey, unitCompatible, validateCourseImport, planSequenceMoves, groupCourseTasks, formatTaskAnswers, correctionDetails, accountRecord, accountFromHomeFields, accountFromHomeState, accountFromPlayer, compareVersions, installationDownloadUrl, parseReleaseMetadata, isRateLimitNotice, createSubmitProtection, buildAutoPlan, executeTimedPlan, buildRepeatPlan, executeRepeatPlan, fillWhenPageReady, isUnreadPage, bookName, taskBook, CONFIRMED_BOOKS, COURSE_TASKS, activityLogLine, activityLogFileName, nextSessionLog, taskLocationLabel, repairQueue };
     return;
   }
   if (document.getElementById('ucampus-transfer-host')) return;
@@ -1827,67 +1870,78 @@
 *,*::before,*::after{box-sizing:border-box} [hidden]{display:none!important}
 section{width:480px;max-width:calc(100vw - 24px);max-height:calc(100vh - 56px);display:flex;flex-direction:column;background:#f4f7fc;border:1px solid #dce4f0;border-radius:20px;box-shadow:0 20px 65px #203a6324,0 3px 12px #203a6312;overflow:hidden}
 header{display:flex;align-items:center;gap:11px;padding:17px 18px 14px;background:#fff;cursor:grab;user-select:none;touch-action:none;flex-shrink:0}header:active{cursor:grabbing}.brand-mark{display:grid;place-items:center;width:39px;height:39px;flex-shrink:0;border-radius:13px;background:linear-gradient(140deg,#5479ff,#3455d9);color:#fff;font:bold 24px/1 'Segoe UI',sans-serif;box-shadow:0 5px 12px #345bea25}.brand-copy{flex:1;min-width:0}.brand-copy strong{display:block;font-size:16px;letter-spacing:.3px;color:#1c2c46}.brand-copy span{font-size:10px;letter-spacing:1.1px;color:#8793a6}.version{font-size:10px;color:#8793a6;font-weight:500;margin-left:5px;letter-spacing:0}
-button{appearance:none;cursor:pointer;border:1px solid #dce4f0;border-radius:9px;background:#fff;padding:9px 11px;font:600 12px/1.45 'Segoe UI','Microsoft YaHei',sans-serif;font-family:inherit;color:#465975;transition:background .15s,border-color .15s,box-shadow .15s,transform .15s;min-width:0}button:hover:not(:disabled){background:#f0f4ff;border-color:#aebef8;box-shadow:0 2px 5px #2548a00b}button:active:not(:disabled){transform:translateY(1px)}button:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid #345bea38;outline-offset:2px}button:disabled{opacity:.42;cursor:default}#toggle,#timer-toggle{padding:6px 10px;border:0;background:#f0f3f9;color:#67758b;font-size:11px}
+button{appearance:none;cursor:pointer;border:1px solid #dce4f0;border-radius:9px;background:#fff;padding:9px 11px;font:600 12px/1.45 'Segoe UI','Microsoft YaHei',sans-serif;font-family:inherit;color:#465975;transition:background .15s,border-color .15s,box-shadow .15s,transform .15s;min-width:0}button:hover:not(:disabled){background:#f0f4ff;border-color:#aebef8;box-shadow:0 2px 5px #2548a00b}button:active:not(:disabled){transform:translateY(1px)}button:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid #345bea38;outline-offset:2px}button:disabled{opacity:.42;cursor:default}#toggle,#timer-toggle,#log-collapse{padding:6px 10px;border:0;background:#f0f3f9;color:#67758b;font-size:11px}
 .current-banner{padding:0 18px 13px;background:#fff;border-bottom:1px solid var(--line)}#current-task{display:block;margin:0;padding:9px 11px;border-radius:9px;color:#3157c2;background:#edf2ff;font-size:11px;line-height:1.6;font-weight:600;overflow-wrap:anywhere}#body,#timer-body{overflow:auto;overscroll-behavior:contain;padding:14px;min-height:0;scrollbar-width:thin;scrollbar-color:#cbd5e6 transparent}#body::-webkit-scrollbar,#task-tree::-webkit-scrollbar,textarea::-webkit-scrollbar{width:5px}#body::-webkit-scrollbar-thumb,#task-tree::-webkit-scrollbar-thumb,textarea::-webkit-scrollbar-thumb{background:#cbd5e6;border-radius:10px}
-.card{background:#fff;border:1px solid var(--line);border-radius:13px;padding:13px;margin-bottom:11px}.card-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:9px;gap:8px}.card-heading strong{font-size:13px;color:#253752}.caption{font-size:10px;font-weight:500;color:#92a0b3;letter-spacing:.5px}.toolbar{display:grid;grid-template-columns:1fr 1fr;gap:7px}.toolbar button{padding:7px 5px;font-size:11px;background:#f7f9fd}.legend{display:flex;gap:12px;font-size:10px;color:#7d8b9e;margin:10px 0 0}.legend span{display:flex;align-items:center;gap:4px}.dot{width:6px;height:6px;border-radius:50%;display:inline-block}.dot.pending{background:#c65460}.dot.done{background:#47a778}.dot.current{background:#4168e9}
-#data-note{font-size:10px;color:#8190a6;margin:8px 0 0}#books-note{margin:0}#task-tree{height:min(340px,42vh);min-height:210px;overflow:auto;overflow-x:hidden;overscroll-behavior:contain;margin-top:10px;scrollbar-width:thin}#task-tree>details{border:1px solid #e8edf5;border-radius:9px;margin-bottom:6px;background:#fff}#task-tree>details>summary{font-size:11px;line-height:1.7;padding:9px 10px;color:#41516b;background:#f8faff;border-radius:9px}#task-tree .unit{margin:4px 5px 7px}summary{cursor:pointer;font-weight:600;list-style:none;position:relative;padding-right:16px;overflow-wrap:anywhere}summary::-webkit-details-marker{display:none}summary::after{content:'›';font:18px/1 sans-serif;color:#9aa8ba;position:absolute;right:3px;top:50%;transform:translateY(-50%) rotate(0deg);transition:transform .15s}details[open]>summary::after{transform:translateY(-50%) rotate(90deg)}#task-tree>details>summary::after{right:9px}#task-tree .unit>summary{padding:9px 11px;font-size:12px;color:#6b7e97}.task-row{display:block;width:calc(100% - 8px);margin:4px;padding:10px 12px;text-align:left;font-size:11px;font-weight:400;line-height:1.65;white-space:pre-line;border:1px solid #f0e2e6;border-radius:8px;color:#b15160;background:#fffafb}.task-row::first-line{font-size:12px;font-weight:650}.task-row.done{background:#edf8f1;color:#397556;border-color:#d9eddf}.task-row.current{border-color:#6f8cf0;background:#eef3ff;color:#315cc9;box-shadow:inset 3px 0 #436be5}.task-row.chosen:not(.current){outline:1px dashed #aab8cf;outline-offset:-1px}
+.card{background:#fff;border:1px solid var(--line);border-radius:13px;padding:12px;margin-bottom:8px}.card-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:9px;gap:8px}.card-heading strong{font-size:13px;color:#253752}.caption{font-size:10px;font-weight:500;color:#92a0b3;letter-spacing:.5px}.toolbar{display:grid;grid-template-columns:1fr 1fr;gap:7px}.toolbar button{padding:7px 5px;font-size:11px;background:#f7f9fd}.legend{display:flex;flex-wrap:wrap;gap:6px 12px;font-size:10px;color:#7d8b9e;margin:8px 0 0}.legend span{display:flex;align-items:center;gap:4px}.dot{width:6px;height:6px;border-radius:50%;display:inline-block}.dot.pending{background:#c65460}.dot.done{background:#47a778}.dot.current{background:#4168e9}
+#data-note{font-size:10px;color:#8190a6;margin:8px 0 0}#books-note{margin:0}#task-tree{height:min(340px,42vh);min-height:210px;overflow:auto;overflow-x:hidden;overscroll-behavior:contain;margin-top:10px;scrollbar-width:thin}#task-tree>details{border:1px solid #e8edf5;border-radius:9px;margin-bottom:6px;background:#fff}#task-tree>details>summary{font-size:11px;line-height:1.7;padding:9px 10px;color:#41516b;background:#f8faff;border-radius:9px}#task-tree .unit{margin:4px 5px 7px}summary{cursor:pointer;font-weight:600;list-style:none;position:relative;padding-right:16px;overflow-wrap:anywhere}summary::-webkit-details-marker{display:none}summary::after{content:'›';font:18px/1 sans-serif;color:#9aa8ba;position:absolute;right:3px;top:50%;transform:translateY(-50%) rotate(0deg);transition:transform .15s}details[open]>summary::after{transform:translateY(-50%) rotate(90deg)}#task-tree>details>summary::after{right:9px}#task-tree .unit>summary{padding:9px 11px;font-size:12px;color:#6b7e97}.task-row{display:block;width:calc(100% - 8px);margin:4px;padding:10px 12px;text-align:left;font-size:11px;font-weight:400;line-height:1.65;white-space:pre-line;border:1px solid #f0e2e6;border-radius:8px;color:#b15160;background:#fffafb}.task-row::first-line{font-size:12px;font-weight:650}.task-row.done{background:#edf8f1;color:#397556;border-color:#d9eddf}.task-row.current{border-color:#d7a441;background:#fff6df;color:#7a4a10;box-shadow:inset 8px 0 #e0a23a,0 0 0 2px #e0a23a;font-weight:650}.task-row.chosen:not(.current){outline:1px dashed #aab8cf;outline-offset:-1px}
 small{display:block;font-size:10px;color:#8190a6;line-height:1.7;margin:7px 0 0}.hint{margin-top:9px}.card>summary{font-size:12px;color:#354864;padding:0 19px 0 0}.card[open]>summary{margin-bottom:10px}.answer-title{color:#8a98aa;font-size:10px;font-weight:400;margin-left:5px}#answer-path{font-size:10px;color:#8290a5;overflow-wrap:anywhere;margin:5px 0 8px}
 textarea,select,input[type=number]{width:100%;font-family:inherit;font-size:12px;color:#354760;border:1px solid #dfe6f1;border-radius:9px;background:#fbfcff;padding:9px 11px}textarea{height:110px;resize:vertical;line-height:1.9;display:block;scrollbar-width:thin}#answer-display{background:#f7f9fd;color:#3a4f70;font-family:'Cascadia Mono',Consolas,'Microsoft YaHei',monospace;letter-spacing:.2px}#answers{margin:10px 0;font-family:Consolas,monospace;font-size:11px}select{margin:10px 0;appearance:auto}input[type=file]{max-width:100%;font-size:11px;color:#8090a7}input[type=file]::file-selector-button{border:1px solid #dbe4f3;background:#f3f6fd;color:#50688c;border-radius:7px;padding:7px 9px;margin-right:8px;cursor:pointer;font-family:inherit}label{font-size:11px;color:#6b7e97;display:block}input[type=number]{margin-top:5px;font-size:18px;font-weight:650;color:#304c8f;font-variant-numeric:tabular-nums}
 .utility-actions{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px}.utility-actions button{font-size:10px;padding:7px 3px;border-color:#e5eaf3;color:#7b8ba2}.main-actions{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:10px}#submit-course{grid-column:1/-1;background:var(--accent);color:#fff;border-color:var(--accent);font-size:13px;padding:11px;box-shadow:0 4px 10px #345bea1d}#submit-course:hover:not(:disabled),#auto-start:hover:not(:disabled){background:#284bd1;border-color:#284bd1}#fill-course{color:#4960a0;background:#f4f7ff;border-color:#dfe6fc}#submit-only{color:#36805d;background:#f3faf6;border-color:#daeee3}.number-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}#auto-preview{background:#f2f5fe;color:#647ca9;border-radius:8px;padding:9px 10px;margin:0 0 10px;font-size:10px}.auto-actions{display:grid;grid-template-columns:1fr 76px;gap:7px}#auto-start{background:#345bea;border-color:#345bea;color:#fff}#auto-stop{color:#c26068;background:#fff5f6;border-color:#f1dce0}#auto-skipped{font-size:10px;background:#fff8ec;color:#a57933;border-radius:8px;padding:8px;max-height:100px;margin-top:10px}#auto-skipped:empty{display:none}.import-actions{display:flex;flex-wrap:wrap;gap:6px}.import-actions button{font-size:10px;padding:7px 9px}.advanced-tools{margin-top:12px;padding-top:10px;border-top:1px solid #edf1f7}.advanced-tools>summary{font-size:11px;color:#92a0b3}.advanced-tools .import-actions{margin-top:10px}
 .status-card{padding:11px 12px;background:#edf2fc;border:1px solid #dfe7f5;border-radius:11px}.status-label{display:flex;align-items:center;gap:6px;font-size:10px;font-weight:650;letter-spacing:.5px;color:#8293ae}.status-label::before{content:'';width:5px;height:5px;background:#6e8ad1;border-radius:50%}pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;font:11px/1.8 'Segoe UI','Microsoft YaHei',sans-serif;font-family:inherit;max-height:145px;margin:5px 0 0;color:#536d96}#status[data-state=error]{color:#b15a61}#status[data-state=success]{color:#38795c}.panel-foot{text-align:center;font-size:9px;letter-spacing:.5px;color:#a3aec0;margin:10px 0 0}
 @media(max-width:480px){:host{right:12px;top:16px}section{max-height:calc(100vh - 32px)}header{padding:13px 14px}#body{padding:10px}}
 
-.timer-window{position:fixed;right:520px;top:32px;width:320px;z-index:2147483646}.timer-window header{padding:14px;gap:9px}.timer-window .brand-copy strong{font-size:15px}.timer-mark{width:34px;height:34px;display:grid;place-items:center;border-radius:11px;background:#eaf0ff;color:#4167dc;font-size:25px;font-weight:650}.timer-window .current-banner{padding:0 14px 12px}#timer-summary{background:#edf2ff;color:#4c68a7;font-size:10px;padding:8px 10px;border-radius:8px;margin:0;max-height:52px;overflow:hidden;overflow-wrap:anywhere}#timer-start-path{margin:0;font-size:10px;overflow-wrap:anywhere;color:#7085a5}#timer-stop-quick{padding:6px 9px;color:#bb5963;background:#fff4f5;border-color:#f1d9dd;font-size:11px}#timer-body{padding:12px}.timer-window #auto-scope{font-size:11px}.timer-window #timer-status[data-state=error]{color:#b15a61}.timer-window #timer-status[data-state=success]{color:#38795c}.timer-link{display:block;width:100%;margin:0 0 11px;padding:10px;background:#edf2ff;border-color:#d9e2fc;color:#4666c7}.update-route{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 8px;font-size:11px;color:#70829b}.update-route select{flex:1;border:1px solid #dce4f0;border-radius:8px;background:#fff;padding:7px 8px;font:inherit;color:#31435f}
+.timer-window{position:fixed;right:520px;top:32px;width:320px;z-index:2147483646}.timer-window header{padding:14px;gap:9px}.timer-window .brand-copy strong{font-size:15px}.timer-mark{width:34px;height:34px;display:grid;place-items:center;border-radius:11px;background:#eaf0ff;color:#4167dc;font-size:25px;font-weight:650}.timer-window .current-banner{padding:0 14px 12px}#timer-summary{background:#edf2ff;color:#4c68a7;font-size:10px;padding:8px 10px;border-radius:8px;margin:0;max-height:52px;overflow:hidden;overflow-wrap:anywhere}#timer-start-path{margin:0;font-size:10px;overflow-wrap:anywhere;color:#7085a5}#timer-stop-quick{padding:6px 9px;color:#bb5963;background:#fff4f5;border-color:#f1d9dd;font-size:11px}#timer-body{padding:12px}.timer-window #auto-scope{font-size:11px}.timer-window #timer-status[data-state=error]{color:#b15a61}.timer-window #timer-status[data-state=success]{color:#38795c}.timer-link{display:block;width:100%;margin:0 0 8px;padding:10px;background:#edf2ff;border-color:#d9e2fc;color:#4666c7}.window-links{margin-bottom:0}.window-links .timer-link{margin:0}.update-route{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 8px;font-size:11px;color:#70829b}.update-route select{flex:1;border:1px solid #dce4f0;border-radius:8px;background:#fff;padding:7px 8px;font:inherit;color:#31435f}
 .timer-metrics{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-bottom:9px}.timer-stat{border:1px solid #dfe7f7;background:#fff;border-radius:12px;padding:10px 12px}.timer-stat small{margin:0;font-size:10px;color:#8594aa}.timer-stat strong{display:block;margin-top:4px;font-size:23px;font-weight:650;line-height:1.3;color:#3b60c7;font-variant-numeric:tabular-nums}#timer-remaining{font-size:21px}#timer-perturb{display:block;margin-top:6px;color:#4869c1;font-size:12px;font-weight:650;line-height:1.35}.timer-progress-line{display:flex;justify-content:space-between;gap:8px;font-size:10px;margin:0 2px 12px;color:#7a8fac}#timer-phase{color:#4869c1}#timer-task{margin:0;color:#5b7298;font-size:11px;line-height:1.8;overflow-wrap:anywhere}
-.window-links{display:grid;grid-template-columns:1fr 1fr;gap:8px}.log-window{position:fixed;right:856px;top:32px;width:340px;max-height:360px;z-index:2147483646}.log-window header{padding:13px;gap:8px}.log-window .brand-copy strong{font-size:15px}#log-export,#log-clear,#log-close{padding:6px 8px;font-size:10px;color:#71839e;border-color:#e0e7f2}#log-body{padding:0 12px 12px;min-height:0;overflow:hidden}#log-list{height:235px;max-height:calc(100vh - 190px);overflow:auto;border:1px solid #e0e8f5;border-radius:10px;background:#fff;padding:9px 10px;color:#5b7195;font-size:11px;line-height:1.9;scrollbar-width:thin;margin:0}#log-body small{font-size:9px;margin-top:7px}
+.window-links{display:grid;grid-template-columns:1fr 1fr;gap:8px}.log-window{position:fixed;right:856px;top:32px;width:400px;max-height:380px;z-index:2147483646}.log-window header{padding:12px 14px;gap:8px}.log-window .brand-copy strong{font-size:15px}.log-tools{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin:0 0 8px}#log-export,#log-folder,#log-clear,#log-close{padding:6px 4px;font-size:10px;color:#71839e;border-color:#e0e7f2}#log-body{padding:0 12px 12px;min-height:0;overflow:hidden}#log-list{height:235px;max-height:calc(100vh - 190px);overflow:auto;border:1px solid #e0e8f5;border-radius:10px;background:#fff;padding:9px 10px;color:#5b7195;font-size:11px;line-height:1.9;scrollbar-width:thin;margin:0}#log-body small{font-size:9px;margin-top:7px}
 /* 胡桃主题：梅花、蝶影与暖金描边，保持正文易读。 */
-:host{--accent:#8d3048;--line:#eadce0;--muted:#917982;color:#473640}section{background:#fcf6f4;border-color:#e7cbd0;box-shadow:0 20px 65px #49202d28,0 3px 12px #49202d12}header{background:linear-gradient(105deg,#fff9f6 0%,#f8e8e9 72%,#efd5d6 100%);border-bottom:1px solid #e7cbd0}.brand-mark{position:relative;background:linear-gradient(140deg,#7d253d,#aa4351);box-shadow:0 5px 12px #70243d40;color:#ffe9bd}.brand-mark::after{content:'✿';position:absolute;right:-6px;top:-8px;color:#d9a160;font-size:16px;text-shadow:0 1px 2px #fff}.brand-copy strong{color:#643044}.brand-copy span,.caption{color:#9b6975}.current-banner{background:#fff9f6;border-color:#ead6d7}#current-task,#timer-summary{background:#faeceb;color:#79384d}.card{border-color:#eedfe0;background:#fffcfa}.card-heading strong{color:#76394d}.task-row.current{border-color:#af6875;background:#faeeed;color:#7c3448;box-shadow:inset 3px 0 #9a4257}.dot.current{background:#9a4257}.timer-link{background:#faedec;color:#833d50;border-color:#e9cbcf}.timer-mark{background:#f7e6e4;color:#92445b}#submit-course,#auto-start{background:#8d3048;border-color:#8d3048;box-shadow:0 4px 10px #8d304830}#submit-course:hover:not(:disabled),#auto-start:hover:not(:disabled){background:#75253d;border-color:#75253d}#fill-course{color:#833e52;background:#fff5f3;border-color:#efd6da}.timer-stat strong,#timer-phase{color:#8d3048}#log-list{background:#fffaf8;color:#674e58;border-color:#eddce0}#log-export{color:#81394c;background:#fff5ee;border-color:#e8d1c7}button:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline-color:#a0486266}.panel-foot::before{content:'✿  ';color:#b96b79}
+:host{--accent:#8d3048;--line:#eadce0;--muted:#917982;color:#473640}section{background:#fcf6f4;border-color:#e7cbd0;box-shadow:0 20px 65px #49202d28,0 3px 12px #49202d12}header{background:linear-gradient(105deg,#fff9f6 0%,#f8e8e9 72%,#efd5d6 100%);border-bottom:1px solid #e7cbd0}.brand-mark{position:relative;background:linear-gradient(140deg,#7d253d,#aa4351);box-shadow:0 5px 12px #70243d40;color:#ffe9bd}.brand-mark::after{content:'✿';position:absolute;right:-6px;top:-8px;color:#d9a160;font-size:16px;text-shadow:0 1px 2px #fff}.brand-copy strong{color:#643044}.brand-copy span,.caption{color:#9b6975}.current-banner{background:#fff9f6;border-color:#ead6d7}#current-task,#timer-summary{background:#faeceb;color:#79384d}.card{border-color:#eedfe0;background:#fffcfa}.card-heading strong{color:#76394d}.task-row.current{border-color:#d7a441;background:#fff6df;color:#7a4a10;box-shadow:inset 8px 0 #e0a23a,0 0 0 2px #e0a23a;font-weight:650}.task-row.done.current{background:#e5f6ea;color:#246b45;border-color:#8fceab;box-shadow:inset 8px 0 #e0a23a,0 0 0 2px #2f9e62}.dot.current{background:#e0a23a}.timer-link{background:#faedec;color:#833d50;border-color:#e9cbcf}.timer-mark{background:#f7e6e4;color:#92445b}#submit-course,#auto-start{background:#8d3048;border-color:#8d3048;box-shadow:0 4px 10px #8d304830}#submit-course:hover:not(:disabled),#auto-start:hover:not(:disabled){background:#75253d;border-color:#75253d}#fill-course{color:#833e52;background:#fff5f3;border-color:#efd6da}.timer-stat strong,#timer-phase{color:#8d3048}#log-list{background:#fffaf8;color:#674e58;border-color:#eddce0}#log-export,#log-folder{color:#81394c;background:#fff5ee;border-color:#e8d1c7}button:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline-color:#a0486266}.panel-foot::before{content:'✿  ';color:#b96b79}
 #update-banner{padding:10px 14px;background:#fff2dc;border-bottom:1px solid #e8c59a;color:#714634}#update-banner strong{display:block;font-size:12px}#update-banner p{margin:3px 0 7px;font-size:11px}#update-banner div{display:flex;gap:8px}#update-banner button{font-size:11px;padding:5px 10px}#update-now{background:#8d3048;color:#fff;border-color:#8d3048}
 .idle-confirm-option{display:flex;align-items:center;gap:8px;padding:9px 12px;margin-bottom:9px;background:#fffaf5;border:1px solid var(--line);border-radius:10px;cursor:pointer}.idle-confirm-option input{accent-color:#8d3048;width:15px;height:15px;flex-shrink:0}
-#account-banner{margin:0 0 8px;padding:8px 11px;border:1px solid #ead2d5;border-radius:9px;background:#fff8f6;color:#783b4e;font-size:12px;font-weight:650;overflow-wrap:anywhere}.account-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}.account-actions button{font-size:10px;padding:6px 9px;color:#804151;background:#fff7f5}.jump-check-actions{display:grid;grid-template-columns:1fr 1fr 70px;gap:6px;margin-top:9px}.jump-check-actions button{padding:8px 4px;font-size:11px}.jump-check-actions #jump-check-stop{color:#ad5263;background:#fff4f5}#jump-check-results{max-height:185px;overflow:auto;margin-top:9px;padding:8px 10px;background:#fff8f5;border:1px solid #eedfe0;border-radius:9px;font-size:11px;line-height:1.7}#jump-check-results:empty{display:none}#submit-top{background:#8d3048;color:#fff;border-color:#8d3048;padding:7px 8px;font-size:10px;white-space:nowrap}.task-line{display:flex;align-items:stretch;gap:3px;margin:4px}.task-line .task-row{flex:1;width:auto;margin:0}.task-manual{flex:0 0 71px;font-size:10px;padding:5px 4px;white-space:normal}.task-row.unreachable:not(.current){background:#f6ebff;border-color:#ddc2f3;color:#6a3d86}.task-row.unreachable.current{box-shadow:inset 3px 0 #8d4db8}.dot.unreachable{background:#c49ae0}
+#account-banner{margin:0 0 8px;padding:8px 11px;border:1px solid #ead2d5;border-radius:9px;background:#fff8f6;color:#783b4e;font-size:12px;font-weight:650;overflow-wrap:anywhere}.account-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}.account-actions button{font-size:10px;padding:6px 9px;color:#804151;background:#fff7f5}.jump-check-actions{display:grid;grid-template-columns:1fr 1fr 70px;gap:6px;margin-top:9px}.jump-check-actions button{padding:8px 4px;font-size:11px}.jump-check-actions #jump-check-stop{color:#ad5263;background:#fff4f5}#jump-check-results{max-height:185px;overflow:auto;margin-top:9px;padding:8px 10px;background:#fff8f5;border:1px solid #eedfe0;border-radius:9px;font-size:11px;line-height:1.7}#jump-check-results:empty{display:none}#submit-top{background:#8d3048;color:#fff;border-color:#8d3048;padding:7px 8px;font-size:10px;white-space:nowrap}.task-line{display:flex;align-items:stretch;gap:3px;margin:4px}.task-line .task-row{flex:1;width:auto;margin:0}.task-manual{flex:0 0 71px;font-size:10px;padding:5px 4px;white-space:normal}.task-row.unreachable:not(.current){background:#f6ebff;border-color:#ddc2f3;color:#6a3d86}.task-row.unreachable.current{background:#fff6df;color:#7a4a10;box-shadow:inset 8px 0 #8d4db8,0 0 0 2px #e0a23a}.task-locate{position:sticky;top:0;z-index:3;display:flex;align-items:center;gap:8px;margin:10px 0 0;padding:8px 10px;border:1px solid #e7cbd0;border-radius:10px 10px 0 0;background:#fff6ea}#task-locate-label{flex:1;min-width:0;font-size:12px;line-height:1.45;color:#7a3d12}#locate-current{flex:none;padding:6px 8px;font-size:10px;color:#8d3048;background:#fff;border-color:#e8d3b0}#task-tree{margin-top:0;border:1px solid #e7cbd0;border-top:0;border-radius:0 0 10px 10px;background:#fff}.repair{margin-top:10px;padding-top:10px;border-top:1px solid #eadce0}#repair-list{display:flex;flex-direction:column;gap:4px;max-height:150px;margin-top:8px;overflow:auto}#repair-list:empty{display:none}.repair-item{display:flex;flex-direction:column;align-items:flex-start;width:100%;text-align:left;padding:7px 9px;font-size:11px;line-height:1.4;font-weight:500;border-color:#e4d4f0;background:#fbf7ff;color:#5c3d78}.repair-item small{margin:1px 0 0;color:#8d74a4}.repair-item.chosen{box-shadow:inset 4px 0 #e0a23a;border-color:#e0a23a}.repair-unit{width:100%;margin-top:6px;padding:7px;font-size:10px;color:#7b6b86}#jump-check-results{max-height:72px}.dot.unreachable{background:#c49ae0}
 #submit-protection{position:fixed;width:240px;max-width:calc(100vw - 24px);padding:14px;background:#fff4e5;border:1px solid #d59a60;border-radius:14px;box-shadow:0 6px 24px #49202d33;z-index:2147483647;color:#79384d}#submit-protection strong{font-size:14px}#submit-protection-clock{display:block;font-size:30px;font-variant-numeric:tabular-nums;color:#8d3048}#submit-protection p{font-size:11px;margin:5px 0}#submit-protection[hidden]{display:none}
+button,#toggle,#timer-toggle,#log-collapse,#timer-stop-quick,#log-close{font-size:13px}
+.brand-copy span,.version{font-size:12px;letter-spacing:0}
+.card-heading strong{font-size:15px}
+#current-task,#timer-summary,#timer-start-path,#timer-task,#task-tree>details>summary,#task-tree .unit>summary,.task-row,.card>summary,small,#data-note,#answer-path,#auto-preview,#auto-skipped,#log-list,#log-body small,pre,#jump-check-results,#update-banner strong,#update-banner p,#update-banner button,#submit-protection p,label,.timer-window #auto-scope,input[type=file],#answers,.toolbar button,.utility-actions button,.import-actions button,.account-actions button,#log-export,#log-folder,#log-clear,#submit-top,.jump-check-actions button,.advanced-tools>summary,.timer-progress-line,.legend,.status-label{font-size:13px}
+.task-row::first-line{font-size:14px}
+.caption,.timer-stat small{font-size:12px}
+#account-banner,#task-locate-label{font-size:14px}
+.task-manual{flex-basis:92px;font-size:13px;padding:8px 6px}
+#locate-current{font-size:13px;padding:8px 10px}
+small:empty{display:none;margin:0}
+.jump-check-actions{grid-template-columns:1fr 1fr}
+.window-links{grid-template-columns:1fr 1fr 1fr}
+.current-banner .account-actions{margin:0 0 8px}
+#timer-summary{max-height:none}
 </style>
-<aside id="submit-protection" hidden role="status" aria-label="提交保护倒计时"><strong>提交过快 · 休息一会</strong><b id="submit-protection-clock">08:00</b><p>提交过于快了，休息会再提交。</p><p>再次出现网页频繁操作提示时，重新计时8分钟。定时任务已停止，不会自动续跑。</p></aside>
+<aside id="submit-protection" hidden role="status" aria-label="提交保护倒计时"><strong>提交过快，先停一下</strong><b id="submit-protection-clock">08:00</b><p>先停 8 分钟。定时已停，不会自己继续。</p></aside>
 <section aria-label="U校园答案搬运助手">
-<header><div class="brand-mark">U</div><div class="brand-copy"><span>✿ 胡桃的学习手记 · U校园</span><strong>答案搬运助手 <b class="version">v${SCRIPT_VERSION}</b></strong></div><button id="submit-top" title="填写并提交所选练习">填写并提交</button><button id="toggle" title="收起或展开助手">收起</button></header>
-<div id="update-banner" role="status" hidden><strong id="update-title">发现新版本</strong><p>官网已发布新版。已授权安装可更新；首次官网下载需向作者获取验证码。GitHub源码继续公开。</p><div><button id="update-now">前往更新</button><button id="update-later">稍后</button></div></div>
-<div class="current-banner"><div id="account-banner" role="status">当前登录账号：正在识别学校和学号…</div><small id="current-task">当前题：识别中</small></div>
+<header><div class="brand-mark">U</div><div class="brand-copy"><strong>答案搬运助手 <b class="version">v${SCRIPT_VERSION}</b></strong></div><button id="submit-top" title="填写并提交所选练习">填写并提交</button><button id="toggle" title="收起或展开助手">收起</button></header>
+<div id="update-banner" role="status" hidden><strong id="update-title">发现新版本</strong><p>有新版。点下面安装，不要选重新安装。</p><div><button id="update-now">前往更新</button><button id="update-later">稍后</button></div></div>
+<div class="current-banner"><div id="account-banner" role="status">正在识别账号…</div><div class="account-actions"><button id="refresh-account" type="button">核对账号</button><button id="bind-account" type="button" hidden>绑定学号</button><button id="claim-legacy" type="button" hidden>认领旧记录</button></div><small id="account-note"></small><small id="current-task">当前题：识别中</small></div>
 <div id="body">
 <div class="card">
-<div class="card-heading"><strong>我的教材</strong><span class="caption">练习目录</span></div>
+<div class="card-heading"><strong>我的教材</strong></div>
 <select id="task" hidden aria-hidden="true" tabindex="-1"></select>
 <div class="toolbar"><button id="read-books">读取首页书架</button><button id="sync-records">同步跨页面记录</button></div>
-<small id="data-note"></small><small id="account-note">账号识别中；提交标记暂不显示。</small><div class="account-actions"><button id="refresh-account" type="button">重新核对账号</button><button id="bind-account" type="button" hidden>绑定学校和学号</button><button id="claim-legacy" type="button" disabled>认领旧版提交记录</button></div><small>旧版标绿需认领；「同步跨页面记录」只同步数据，不会自动指定账号。</small><small id="books-note">仅显示当前账号首页实际读到的教材；有内置答案不代表账号拥有该书。无答案的教材显示（0/0）。</small>
-<div id="task-tree" aria-label="按教材和单元分类的练习目录"></div>
-<div class="legend"><span><i class="dot pending"></i>有答案 · 未交</span><span><i class="dot done"></i>已提交</span><span><i class="dot current"></i>当前题</span><span><i class="dot unreachable"></i>跳转未找到</span></div>
-<small>单元进度为（已做/已收录）。紫底是跨账号共享的跳转失败题；列表右侧按钮只改当前账号的本地提交标记，不会向网站提交。</small>
-<div class="jump-check-actions"><button id="jump-check-unit">检查当前单元</button><button id="jump-check-book">检查整本教材</button><button id="jump-check-stop" disabled>停止</button></div>
-<small>整本教材只完整检查一次，结果跨账号共享；仅显示未找到的练习。检查期间请保持课本页打开。</small><pre id="jump-check-results" role="status" aria-live="polite"></pre>
+<small id="data-note"></small>
+<div id="task-locate" class="task-locate"><strong id="task-locate-label">还没识别到当前教材和单元</strong><button id="locate-current" type="button" title="只滚动练习列表，不会跳转网页">回到当前页</button></div><div id="task-tree" aria-label="按教材和单元分类的练习目录"></div>
+<div class="legend"><span><i class="dot pending"></i>未交</span><span><i class="dot done"></i>已交</span><span><i class="dot current"></i>当前</span><span><i class="dot unreachable"></i>待修</span></div>
+<div class="repair"><div class="card-heading"><strong>待修复</strong><span id="repair-count" class="caption"></span></div><div class="jump-check-actions"><button id="jump-check-book">检查整本</button><button id="jump-check-unit" type="button">复查本单元</button><button id="repair-current" type="button">用当前页修复</button><button id="jump-check-stop" disabled>停止</button></div><div id="repair-list"></div><small id="repair-note"></small><pre id="jump-check-results" role="status" aria-live="polite"></pre></div>
 </div>
-<details class="card" id="answer-view" open><summary>所选练习答案 <span class="answer-title">按顺序查看 · 可复制</span></summary><small id="answer-path"></small><textarea id="answer-display" readonly aria-label="所选练习答案"></textarea></details>
-<div class="card"><div class="card-heading"><strong>练习操作</strong><span class="caption">选择后执行</span></div>
-<div class="utility-actions"><button id="jump">跳到这道题</button><button id="detect">识别当前练习</button><button id="bind-route">记住当前页位置</button></div>
-<div class="main-actions"><button id="submit-course">填写并提交</button><button id="fill-course">仅填写答案</button><button id="submit-only" title="提交网页现有答案，不重新填写">仅提交</button></div><small class="hint">手动改好答案后用「仅提交」，保留网页现有内容。</small></div>
-<div class="window-links"><button id="show-timer" class="timer-link">定时答题窗口 ↗</button><button id="toggle-log" class="timer-link">关闭日志窗口</button></div>
-<button id="check-update" class="timer-link">检查新版</button><small>仅读取公开版本号；官网下载及后续更新使用可撤销的安装授权。GitHub源码仍公开。</small>
-<label class="idle-confirm-option"><input id="auto-idle-confirm" type="checkbox">手动答题时，长时间未操作自动点「确定」</label><small>定时答题会自动确认指定的闲置提示，填完并核对当前题后提前提交，跳过的等待时间不补回。</small>
-<details class="card" id="import-panel"><summary>导入答案与页面工具</summary><small>选择答案 JSON 自动导入，或粘贴后点导入。</small><input id="file" type="file" accept="application/json,.json"><textarea id="answers" placeholder="在此粘贴完整答案 JSON"></textarea><div class="import-actions"><button id="import-course">导入整单元答案</button><button id="preview">核对答案</button><button id="fill" disabled>填写本页答案</button></div><small>导入只保存；同一本书、同一道题的答案会更新。</small>
+<details class="card" id="answer-view"><summary>所选答案</summary><small id="answer-path"></small><textarea id="answer-display" readonly aria-label="所选练习答案"></textarea></details>
+<div class="card"><div class="card-heading"><strong>练习操作</strong></div>
+<div class="utility-actions"><button id="jump">跳到这道题</button><button id="detect">识别当前练习</button><button id="bind-route">记住当前位置</button></div>
+<div class="main-actions"><button id="submit-course">填写并提交</button><button id="fill-course">仅填写</button><button id="submit-only" title="提交网页现有答案，不重新填写">仅提交</button></div></div>
+<div class="window-links"><button id="show-timer" class="timer-link">定时答题</button><button id="toggle-log" class="timer-link">日志</button><button id="check-update" class="timer-link">检查新版</button></div>
+<label class="idle-confirm-option"><input id="auto-idle-confirm" type="checkbox">长时间未操作，自动点确定</label>
+<details class="card" id="import-panel"><summary>导入答案</summary><input id="file" type="file" accept="application/json,.json"><textarea id="answers" placeholder="粘贴答案 JSON"></textarea><div class="import-actions"><button id="import-course">导入整单元</button><button id="preview">核对</button><button id="fill" disabled>填写本页</button></div>
 <details class="advanced-tools"><summary>页面资料与模板</summary><div class="import-actions"><button id="scan">采集当前练习</button><button id="export">导出页面资料</button><button id="template">导出答案模板</button></div></details></details>
-<div class="status-card"><div class="status-label">运行状态</div><pre id="status" role="status" aria-live="polite">准备就绪。选择一道练习开始。</pre></div><div class="panel-foot">拖动顶部标题可移动窗口</div>
+<div class="status-card"><div class="status-label">状态</div><pre id="status" role="status" aria-live="polite">选一道练习开始。</pre></div>
 </div></section>
 <section id="timer-window" class="timer-window" aria-label="独立定时答题窗口">
-<header id="timer-header"><div class="timer-mark">✦</div><div class="brand-copy"><span>独立任务窗口</span><strong>定时答题</strong></div><button id="timer-stop-quick" disabled title="停止正在运行的定时任务">停止</button><button id="timer-toggle">收起</button></header>
-<div class="current-banner"><small id="timer-summary">未启动 · 先在主窗口选择起始练习</small></div>
-<div id="timer-body"><div class="timer-metrics"><div class="timer-stat"><small>已用时</small><strong id="timer-elapsed">00:00</strong></div><div class="timer-stat"><small>距本题计划提交</small><strong id="timer-remaining">—</strong><small id="timer-perturb">扰动未开启</small></div></div><small id="timer-total" hidden>总倒计时：—</small><div class="timer-progress-line"><span id="timer-progress">已完成 0 / 0 道</span><span id="timer-phase">未启动</span></div><div class="card"><div class="card-heading"><strong>当前练习</strong><span class="caption">实际任务位置</span></div><small id="timer-task">尚未开始</small></div><div class="card"><div class="card-heading"><strong>所选练习</strong><span class="caption">与主窗口同步</span></div><small id="timer-start-path"></small></div>
+<header id="timer-header"><div class="timer-mark">✦</div><div class="brand-copy"><strong>定时答题</strong></div><button id="timer-stop-quick" disabled title="停止正在运行的定时任务">停止</button><button id="timer-toggle">收起</button></header>
+<div class="current-banner"><small id="timer-summary">还没开始</small></div>
+<div id="timer-body"><div class="timer-metrics"><div class="timer-stat"><small>已用时</small><strong id="timer-elapsed">00:00</strong></div><div class="timer-stat"><small>距提交</small><strong id="timer-remaining">—</strong><small id="timer-perturb">扰动未开启</small></div></div><small id="timer-total" hidden>总倒计时：—</small><div class="timer-progress-line"><span id="timer-progress">已完成 0 / 0 道</span><span id="timer-phase">未启动</span></div><div class="card"><div class="card-heading"><strong>练习</strong></div><small id="timer-task">尚未开始</small><small id="timer-start-path"></small></div>
 <div class="card"><div id="auto-panel">
 <div class="number-grid"><label>总分钟数<input id="auto-minutes" type="number" min="0.1" max="1440" step="0.1" value="5"></label><label><span id="auto-count-label">练习数</span><input id="auto-count" type="number" min="1" max="500" step="1" value="5"></label></div>
-<label class="idle-confirm-option"><input id="auto-repeat" type="checkbox">重复答题（包含已做题，整本循环至倒计时结束）</label><small id="auto-repeat-note" hidden>从所选题开始，走到书末后从本书第一题继续。练习数只用于计算间隔；跳转失败或三次都读不到就跳过。闲置提示可提前提交，但重复模式的总时间不缩短。</small>
-<label class="idle-confirm-option"><input id="auto-perturb" type="checkbox">随机扰动（每题单独加一段等待）</label><div class="number-grid"><label>扰动上限（秒）<input id="auto-perturb-seconds" type="number" min="1" max="500" step="1" value="100"></label></div><small id="auto-perturb-note">每题在自己的分配时间后，再等 0 到所填秒数。不计入总时间，也不平分。长时间未操作会结束这一题的扰动并提交，下一题重新抽。重复答题同样另加这一段，总倒计时在扰动期间停住。</small>
+<label class="idle-confirm-option"><input id="auto-repeat" type="checkbox">重复答题，含已做的题</label><small id="auto-repeat-note" hidden>做完再从头，跳不过的会跳过。</small>
+<label class="idle-confirm-option"><input id="auto-perturb" type="checkbox">每题随机多等，不计入总时间</label><div class="number-grid"><label>最多再等（秒）<input id="auto-perturb-seconds" type="number" min="1" max="500" step="1" value="100"></label></div><small id="auto-perturb-note" hidden></small>
 <select id="auto-scope"><option value="unit">从所选题往后 · 当前单元</option><option value="book">从所选题往后 · 当前教材</option></select>
-<small id="auto-preview">5分钟做5道练习，平均1分钟一道。先填，到时间再提交。</small><div class="auto-actions"><button id="auto-start">开始定时任务</button><button id="auto-stop" disabled>停止</button></div>
-<small>每题是一整页练习。跳转成功后第1、2、3秒各读一次，读到就填；三次都读不到就下一题。请保持页面打开，电脑不要休眠。</small><pre id="auto-skipped" aria-label="跳转失败记录"></pre></div></div>
-<div class="status-card"><div class="status-label">定时任务状态</div><pre id="timer-status" role="status" aria-live="polite">设置分钟数和题数后，点击开始。</pre></div><div class="panel-foot">独立拖动、收起 · 收起不会停止任务</div></div></section>
-<section id="log-window" class="log-window" aria-label="实时操作日志窗口"><header id="log-header"><div class="timer-mark">✿</div><div class="brand-copy"><span>本地留存 · 最近120条</span><strong>操作日志</strong></div><button id="log-export" title="将最近120条日志下载为文本">导出</button><button id="log-clear">清空</button><button id="log-close">关闭</button></header><div id="log-body"><pre id="log-list" role="log" aria-live="polite" aria-label="实时操作记录">还没有操作记录。</pre><small>最近120条保存在本机；导出前可查看并清理个人信息。关闭此窗不会停止任务。</small></div></section>`;
+<small id="auto-preview">5 分钟，5 题，约每题 60 秒。</small><div class="auto-actions"><button id="auto-start">开始</button><button id="auto-stop" disabled>停止</button></div>
+<pre id="auto-skipped" aria-label="跳转失败记录"></pre></div></div>
+<div class="status-card"><div class="status-label">状态</div><pre id="timer-status" role="status" aria-live="polite">填好分钟和题数，点开始。</pre></div></div></section>
+<section id="log-window" class="log-window" aria-label="实时操作日志窗口"><header id="log-header"><div class="timer-mark">✿</div><div class="brand-copy"><strong>操作日志</strong></div><button id="log-collapse" title="收起日志内容，记录仍继续">收起</button><button id="log-close">关闭</button></header><div id="log-body"><div class="log-tools"><button id="log-folder" title="选择文件夹后，每一行日志追加到当天的文本">存文件夹</button><button id="log-export" title="下载本次打开以来的全部日志，窗口仍只显示120条">导出</button><button id="log-clear">清空</button></div><pre id="log-list" role="log" aria-live="polite" aria-label="实时操作记录">还没有操作记录。</pre><small id="log-note">导出是这次全部。清空不删文件。</small></div></section>`;
   (document.body || document.documentElement).appendChild(host);
   const ui = id => shadow.getElementById(id);
   const ACTIVITY_LOG_KEY = 'ucampus-activity-log/v1';
@@ -1931,10 +1985,99 @@ textarea,select,input[type=number]{width:100%;font-family:inherit;font-size:12px
     lastActivityMessage = message;
     const now = new Date();
     const time = now.toLocaleTimeString('zh-CN', { hour12: false });
-    activityLog.push({ time, message, at: now.toISOString() });
+    const entry = { time, message, at: now.toISOString() };
+    activityLog.push(entry);
     if (activityLog.length > 120) activityLog.splice(0, activityLog.length - 120);
     try { sharedWrite(ACTIVITY_LOG_KEY, activityLog); } catch { /* 存储不可用时仍显示本页日志 */ }
+    rememberSessionEntry(entry);
+    enqueueActivityFile(activityLogLine(entry));
     renderActivityLog();
+  }
+  const SESSION_LOG_KEY = 'ucampus-activity-session/v1';
+  const SESSION_LOG_GAP_MS = 3 * 60 * 60 * 1000;
+  const SESSION_LOG_LIMIT = 700;
+  function readSessionLog() {
+    try {
+      if (typeof GM_getValue !== 'function') return null;
+      const saved = GM_getValue(SESSION_LOG_KEY);
+      if (!saved || typeof saved !== 'object' || !Array.isArray(saved.entries) || typeof saved.updatedAt !== 'number') return null;
+      return saved;
+    } catch { return null; }
+  }
+  function writeSessionLog(data) {
+    try { if (typeof GM_setValue === 'function') GM_setValue(SESSION_LOG_KEY, data); } catch { /* 会话日志写不进时，导出仍用窗口里的120条 */ }
+  }
+  function rememberSessionEntry(entry) {
+    writeSessionLog(nextSessionLog(readSessionLog(), activityLog, entry, Date.now(), SESSION_LOG_GAP_MS, SESSION_LOG_LIMIT));
+  }
+  function sessionLogForExport() {
+    const saved = readSessionLog();
+    if (!saved || Date.now() - saved.updatedAt > SESSION_LOG_GAP_MS || !saved.entries.length) return null;
+    return saved.entries;
+  }
+  let logDirHandle = null, logDirReady = null, logFileQueue = Promise.resolve();
+  const pendingLogLines = [];
+  function setLogFolderNote(text) {
+    const note = ui('log-note');
+    if (note && note.textContent !== text) note.textContent = text;
+  }
+  function logDirDb() {
+    return new Promise((resolve, reject) => {
+      const request = indexedDB.open('ucampus-log-dir', 1);
+      request.onupgradeneeded = () => request.result.createObjectStore('kv');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  }
+  async function storeLogDir(handle) {
+    const db = await logDirDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('kv', 'readwrite');
+      tx.objectStore('kv').put(handle, 'dir');
+      tx.oncomplete = resolve;
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  }
+  async function loadLogDir() {
+    const db = await logDirDb();
+    const handle = await new Promise((resolve, reject) => {
+      const tx = db.transaction('kv', 'readonly');
+      const request = tx.objectStore('kv').get('dir');
+      request.onsuccess = () => resolve(request.result || null);
+      request.onerror = () => reject(request.error);
+    });
+    db.close();
+    return handle || null;
+  }
+  function ensureLogDir() {
+    if (!logDirReady) logDirReady = loadLogDir().then(handle => { logDirHandle = handle; return handle; }).catch(() => null);
+    return logDirReady;
+  }
+  async function writeActivityFile(line) {
+    if (!line) return;
+    if (!logDirHandle) { if (pendingLogLines.length < 500) pendingLogLines.push(line); return; }
+    const permission = await logDirHandle.queryPermission({ mode: 'readwrite' });
+    if (permission !== 'granted') {
+      if (pendingLogLines.length < 500) pendingLogLines.push(line);
+      setLogFolderNote('点一次「存文件夹」重新授权。');
+      return;
+    }
+    const fileHandle = await logDirHandle.getFileHandle(activityLogFileName(line), { create: true });
+    const file = await fileHandle.getFile();
+    const writable = await fileHandle.createWritable({ keepExistingData: true });
+    await writable.seek(file.size);
+    const header = file.size === 0 ? '\uFEFFU校园答案搬运助手 v' + SCRIPT_VERSION + ' 操作日志\n' : '';
+    await writable.write(header + line + '\n');
+    await writable.close();
+  }
+  function enqueueActivityFile(line) {
+    if (!line) return logFileQueue;
+    logFileQueue = logFileQueue.then(async () => {
+      await ensureLogDir();
+      await writeActivityFile(line);
+    }).catch(() => setLogFolderNote('这一行没写进文件夹。'));
+    return logFileQueue;
   }
   function formatTimerDuration(seconds) {
     const value = Math.max(0, Math.floor(seconds)), minutes = Math.floor(value / 60), rest = String(value % 60).padStart(2, '0');
@@ -1950,7 +2093,7 @@ textarea,select,input[type=number]{width:100%;font-family:inherit;font-size:12px
       'timer-elapsed': formatTimerDuration(elapsed), 'timer-remaining': remaining,
       'timer-progress': state.repeating ? '重复答题 · 已确认提交 ' + (state.completed || 0) + ' 次' : '已完成 ' + (state.completed || 0) + ' / ' + (state.targetCount || 0) + ' 道',
       'timer-phase': phaseNames[state.phase] || '未启动',
-      'timer-task': state.currentTask ? state.currentTask.path.join(' / ') : ui('timer-start-path').textContent || '先在主窗口选择起始练习',
+      'timer-task': state.currentTask ? state.currentTask.path.join(' / ') : ui('timer-start-path').textContent || '还没开始',
       'timer-perturb': perturbCaption(state)
     };
     ui('timer-total').hidden = !state.repeating;
@@ -1962,7 +2105,7 @@ textarea,select,input[type=number]{width:100%;font-family:inherit;font-size:12px
     for (const [id, text] of Object.entries(fields)) if (ui(id).textContent !== text) ui(id).textContent = text;
   }
   function perturbCaption(state) {
-    if (!ui('auto-perturb').checked) return '扰动未开启';
+    if (!ui('auto-perturb').checked) return '';
     if (Number.isFinite(state.perturbMs)) return '本题扰动 ' + Math.round(state.perturbMs / 1000) + ' 秒';
     const max = Number(ui('auto-perturb-seconds').value) || 0;
     return '扰动 0–' + max + ' 秒';
@@ -2195,7 +2338,7 @@ textarea,select,input[type=number]{width:100%;font-family:inherit;font-size:12px
   setTimeout(() => { try { refreshProtectionWindow(scanRateNotices()); } catch { /* 频繁提示失败不影响闲置检测 */ } confirmIdleNotice(); }, 0);
   setInterval(() => { try { refreshProtectionWindow(scanRateNotices()); } catch { /* 频繁提示失败不影响闲置检测 */ } confirmIdleNotice(); }, 500);
   const ROUTE_KEY = 'ucampus-learned-routes/v1';
-  let taskTreeSignature = '';
+  let taskTreeSignature = '', repairListSignature = '';
   let lastTreeFocus = '';
   const taskTreeNodes = new Map();
   let captured = null;
@@ -2780,6 +2923,7 @@ textarea,select,input[type=number]{width:100%;font-family:inherit;font-size:12px
   const TIMER_COLLAPSED_KEY = 'ucampus-auto-panel-collapsed/v1';
   const LOG_PANEL_KEY = 'ucampus-log-panel-pos/v1';
   const LOG_VISIBLE_KEY = 'ucampus-log-visible/v1';
+  const LOG_COLLAPSED_KEY = 'ucampus-log-collapsed/v1';
   function readSubmitted() {
     const key = accountSubmittedKey();
     if (!key) return new Set();
@@ -2978,12 +3122,14 @@ textarea,select,input[type=number]{width:100%;font-family:inherit;font-size:12px
       const bookText = book.name + '（' + book.done + '/' + book.total + '）';
       if (bookState.title.textContent !== bookText) bookState.title.textContent = bookText;
       if (recenter) bookState.node.open = book.name === currentBook;
+      bookState.node.classList.toggle('book-current', book.name === currentBook);
       for (const unit of book.units) {
         const state = taskTreeNodes.get(unit.key);
         const title = 'Unit ' + unit.number + '（' + unit.done + '/' + unit.total + '）';
         if (state.title.textContent !== title) state.title.textContent = title;
         const activeUnit = book.name === currentBook && unit.number === currentUnit;
         if (recenter) state.node.open = activeUnit;
+        state.node.classList.toggle('unit-current', activeUnit);
         if (activeUnit) currentUnitNode = state.node;
         for (const entry of unit.entries) {
           const { row, action } = state.rows.get(entry.index), isCurrent = entry.index === currentIndex;
@@ -3008,15 +3154,65 @@ textarea,select,input[type=number]{width:100%;font-family:inherit;font-size:12px
     if (ui('answer-path').textContent !== pathText) ui('answer-path').textContent = pathText;
     if (ui('timer-start-path').textContent !== pathText) ui('timer-start-path').textContent = pathText;
     updateTimerMetrics();
+    const location = taskLocationLabel(currentBook, currentUnit) || '还没识别到当前教材和单元';
+    if (ui('task-locate-label').textContent !== location) ui('task-locate-label').textContent = location;
+    ui('locate-current').disabled = !(currentRow || currentUnitNode);
     if (recenter) {
       lastTreeFocus = focus;
-      const target = currentRow || currentUnitNode;
-      if (target) requestAnimationFrame(() => {
-        // 只滚动列表，避免把整页课本或面板一起滚走。
-        const box = ui('task-tree'), rect = box.getBoundingClientRect(), item = target.getBoundingClientRect();
-        box.scrollTop += item.top - rect.top - (box.clientHeight - item.height) / 2;
-      });
+      scrollTaskIntoView(currentRow || currentUnitNode);
     }
+  }
+  function scrollTaskIntoView(target) {
+    if (!target) return;
+    const unit = target.classList?.contains('unit') ? target : target.closest?.('.unit');
+    const book = unit?.parentElement;
+    if (book?.tagName === 'DETAILS') book.open = true;
+    if (unit) unit.open = true;
+    requestAnimationFrame(() => {
+      // 只滚动列表，避免把整页课本或面板一起滚走。
+      const box = ui('task-tree');
+      if (!box) return;
+      const rect = box.getBoundingClientRect(), item = target.getBoundingClientRect();
+      if (!rect.height || !item.height) return;
+      box.scrollTop += item.top - rect.top - (box.clientHeight - item.height) / 2;
+    });
+  }
+  function renderRepairList() {
+    const book = activeBook();
+    const items = repairQueue(COURSE_TASKS, book, navigationFailures(book));
+    const checked = !!navigationBookRecord(book).checkedAt;
+    const signature = (checked ? '1' : '0') + '\n' + items.map(item => item.index + '\t' + item.reason).join('\n');
+    const count = ui('repair-count'), note = ui('repair-note'), list = ui('repair-list'), button = ui('repair-current');
+    if (count) count.textContent = items.length ? items.length + ' 道' : '';
+    const noteText = items.length ? '打开那一页，再点修复。' : '';
+    if (note && note.textContent !== noteText) note.textContent = noteText;
+    const selected = ui('task').value === '' ? null : COURSE_TASKS[Number(ui('task').value)];
+    const selectedKey = selected ? taskKey(selected.path, selected.book) : '';
+    if (button) button.disabled = !!jumpCheckState.running || !items.some(item => taskKey(COURSE_TASKS[item.index].path, COURSE_TASKS[item.index].book) === selectedKey);
+    if (!list) return;
+    if (signature !== repairListSignature) {
+      repairListSignature = signature;
+      list.replaceChildren();
+      for (const item of items) {
+        const task = COURSE_TASKS[item.index];
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'repair-item';
+        row.dataset.index = String(item.index);
+        const name = document.createElement('span');
+        name.textContent = task.path.join(' / ');
+        const why = document.createElement('small');
+        why.textContent = item.reason || '跳转未找到';
+        row.append(name, why);
+        row.onclick = () => {
+          ui('task').value = String(item.index);
+          paintTaskOptions();
+          status('已选中。请手动打开这一页，再点「用当前页修复」。');
+        };
+        list.appendChild(row);
+      }
+    }
+    list.querySelectorAll('.repair-item').forEach(row => row.classList.toggle('chosen', row.dataset.index === ui('task').value));
   }
   function paintTaskOptions(done = readSubmitted(), book = activeBook()) {
     const visibleBooks = new Set(ownedBooks());
@@ -3046,14 +3242,9 @@ textarea,select,input[type=number]{width:100%;font-family:inherit;font-size:12px
     const checked = !!navigationBookRecord(book).checkedAt;
     ui('jump-check-book').disabled = jumpCheckState.running || checked;
     ui('jump-check-book').title = checked ? '这本教材已经完整检查过一次，结果由所有账号共享' : '';
-    ui('jump-check-book').textContent = checked ? '整本已检查' : '检查整本教材';
-    if (!jumpCheckState.running) {
-      const failures = navigationFailures(book);
-      const names = COURSE_TASKS.filter(task => taskBook(task) === book && failures[taskKey(task.path, task.book)])
-        .map(task => '✗ ' + task.path.join(' / ') + '：' + failures[taskKey(task.path, task.book)].reason);
-      ui('jump-check-results').textContent = checked || names.length
-        ? (checked ? '本教材已完整检查一次；' : '已有检查记录；') + '未找到 ' + names.length + ' 道。' + (names.length ? '\n' + names.join('\n') : '') : '';
-    }
+    ui('jump-check-book').textContent = checked ? '已检查过' : '检查整本';
+    renderRepairList();
+    if (!jumpCheckState.running) ui('jump-check-results').textContent = '';
     updateDataNote(done);
   }
   function rememberSubmitted(task) {
@@ -3144,7 +3335,7 @@ textarea,select,input[type=number]{width:100%;font-family:inherit;font-size:12px
   }
   function setLogVisible(visible, save = true) {
     ui('log-window').hidden = !visible;
-    ui('toggle-log').textContent = visible ? '关闭日志窗口' : '显示日志窗口';
+    ui('toggle-log').textContent = visible ? '关闭日志' : '打开日志';
     if (save) { try { localStorage.setItem(LOG_VISIBLE_KEY, JSON.stringify(visible)); } catch {} }
     if (visible) { const rect = ui('log-window').getBoundingClientRect(); placeLogPanel(rect.left, rect.top); renderActivityLog(); }
   }
@@ -3162,8 +3353,18 @@ textarea,select,input[type=number]{width:100%;font-family:inherit;font-size:12px
     try { visible = JSON.parse(localStorage.getItem(LOG_VISIBLE_KEY) || 'true') !== false; } catch {}
     // 定位时先不把未布局的隐藏元素坐标写回。
     ui('log-window').hidden = !visible;
-    ui('toggle-log').textContent = visible ? '关闭日志窗口' : '显示日志窗口';
+    ui('toggle-log').textContent = visible ? '关闭日志' : '打开日志';
+    let collapsed = false;
+    try { collapsed = JSON.parse(localStorage.getItem(LOG_COLLAPSED_KEY) || 'false') === true; } catch {}
+    setLogCollapsed(collapsed, false);
     if (visible) renderActivityLog();
+  }
+  function setLogCollapsed(collapsed, save = true) {
+    ui('log-body').hidden = collapsed;
+    ui('log-collapse').textContent = collapsed ? '展开' : '收起';
+    ui('log-collapse').title = collapsed ? '展开日志内容' : '收起日志内容，记录仍继续';
+    if (save) { try { localStorage.setItem(LOG_COLLAPSED_KEY, JSON.stringify(collapsed)); } catch {} }
+    if (!collapsed && !ui('log-window').hidden) renderActivityLog();
   }
   const IMPORT_KEY = 'ucampus-imported-course-tasks/v1';
   function mergeCourseTasks(tasks) {
@@ -3219,13 +3420,45 @@ textarea,select,input[type=number]{width:100%;font-family:inherit;font-size:12px
   enableDrag(ui('log-window'), ui('log-header'), LOG_PANEL_KEY, placeLogPanel);
   ui('toggle-log').onclick = () => setLogVisible(ui('log-window').hidden);
   ui('log-close').onclick = () => setLogVisible(false);
+  ui('log-collapse').onclick = () => setLogCollapsed(!ui('log-body').hidden);
+  ui('log-folder').onclick = run(async () => {
+    if (typeof showDirectoryPicker !== 'function') throw new Error('这个浏览器不能直接把日志写入文件夹。请用 Edge 或 Chrome 打开 U校园后再点。');
+    let handle = logDirHandle || await ensureLogDir();
+    try {
+      if (handle) {
+        const permission = await handle.requestPermission({ mode: 'readwrite' });
+        if (permission !== 'granted') handle = null;
+      }
+      if (!handle) handle = await showDirectoryPicker({ id: 'ucampus-activity-log', mode: 'readwrite' });
+    } catch (error) {
+      if (error?.name === 'AbortError') return;
+      throw error;
+    }
+    await storeLogDir(handle);
+    logDirHandle = handle;
+    const seen = new Set();
+    for (const item of activityLog) {
+      const line = activityLogLine(item);
+      if (!line || seen.has(line)) continue;
+      seen.add(line);
+      enqueueActivityFile(line);
+    }
+    for (const line of pendingLogLines.splice(0, pendingLogLines.length)) if (!seen.has(line)) enqueueActivityFile(line);
+    await logFileQueue;
+    setLogFolderNote('已记到所选文件夹。');
+  }, { alertOnError: true, actionName: '选择日志文件夹' });
+  ensureLogDir().then(async handle => {
+    if (!handle) return;
+    const permission = await handle.queryPermission({ mode: 'readwrite' });
+    setLogFolderNote(permission === 'granted' ? '新日志会追加到文件夹。' : '点一次「存文件夹」重新授权。');
+  }).catch(() => {});
   ui('log-export').onclick = () => {
-    if (!activityLog.length) { window.alert('暂无可导出的日志。'); return; }
-    const lines = activityLog.map(item => {
-      const date = item.at && !Number.isNaN(Date.parse(item.at)) ? new Date(item.at).toLocaleDateString('sv-SE') + ' ' : '';
-      return date + item.time + '  ' + item.message;
-    });
-    const blob = new Blob(['\uFEFF' + 'U校园答案搬运助手 v' + SCRIPT_VERSION + ' 操作日志（最近120条）\n' + lines.join('\n') + '\n'], { type: 'text/plain;charset=utf-8' });
+    const session = sessionLogForExport();
+    const source = session || activityLog;
+    if (!source.length) { window.alert('暂无可导出的日志。'); return; }
+    const lines = source.map(activityLogLine).filter(Boolean);
+    const title = session ? '操作日志（本次打开以来 ' + session.length + ' 条）' : '操作日志（最近120条）';
+    const blob = new Blob(['\uFEFF' + 'U校园答案搬运助手 v' + SCRIPT_VERSION + ' ' + title + '\n' + lines.join('\n') + '\n'], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob), link = document.createElement('a');
     link.href = url;
     link.download = 'U校园操作日志-' + new Date().toLocaleDateString('sv-SE') + '.txt';
@@ -3520,7 +3753,7 @@ textarea,select,input[type=number]{width:100%;font-family:inherit;font-size:12px
       }, 6000);
       if (!controls) {
         const shown = [...document.querySelectorAll('.pc-tab-view-container, .pc-task')].filter(visible).map(controlLabel);
-        throw new Error('跳转卡在「' + label + '」。当前标签：' + [...new Set(shown)].join('、') + '。可手动打开目标题，再点“记住当前页位置”。');
+        throw new Error('跳转卡在「' + label + '」。当前标签：' + [...new Set(shown)].join('、') + '。可手动打开目标题，再点“记住当前位置”。');
       }
       if (controls.length !== 1) throw new Error(`页面上有多个「${label}」，没有继续跳。`);
       const control = headerControls(label)[0];
@@ -3554,6 +3787,7 @@ textarea,select,input[type=number]{width:100%;font-family:inherit;font-size:12px
     jumpCheckState = { running: true, cancelled: false };
     ui('jump-check-unit').disabled = true;
     ui('jump-check-book').disabled = true;
+    ui('repair-current').disabled = true;
     ui('jump-check-stop').disabled = false;
     result.textContent = `准备检查 ${tasks.length} 道练习……`;
     try {
@@ -3579,7 +3813,7 @@ textarea,select,input[type=number]{width:100%;font-family:inherit;font-size:12px
       const summary = (jumpCheckState.cancelled ? '跳转检查已停止' : '跳转检查完成') + `：${passed + failed}/${tasks.length} 道，成功 ${passed}，失败 ${failed}。`;
       if (scope === 'book' && !jumpCheckState.cancelled && passed + failed === tasks.length) finishBookNavigationCheck(book);
       result.textContent = summary + (failed ? '\n仅列出未找到：\n' + lines.join('\n') : '\n没有未找到的练习。');
-      status(summary + (failed ? ' 仅未找到的练习列在教材目录下。' : ''));
+      status(summary + (failed ? ' 失败的题在「待修复」。' : ''));
     } finally {
       jumpCheckState.running = false;
       ui('jump-check-unit').disabled = false;
@@ -3666,12 +3900,13 @@ textarea,select,input[type=number]{width:100%;font-family:inherit;font-size:12px
     ui('auto-repeat-note').hidden = !repeating;
     ui('auto-perturb').disabled = autoState.running;
     ui('auto-perturb-seconds').disabled = !perturb || autoState.running;
-    ui('auto-perturb-note').hidden = false;
+    ui('auto-perturb-note').hidden = true;
     ui('auto-count-label').textContent = repeating ? '节奏题数' : '练习数';
     ui('auto-scope').disabled = repeating || autoState.running;
     const minutes = Number(ui('auto-minutes').value), count = Number(ui('auto-count').value);
-    const perturbText = perturb ? ' 每题另加 0–' + (Number(ui('auto-perturb-seconds').value) || 0) + ' 秒随机扰动，不计入总时间。' : '';
-    ui('auto-preview').textContent = minutes > 0 && count > 0 ? repeating ? '总时间 ' + minutes + ' 分钟，约每 ' + (minutes * 60 / count).toFixed(1) + ' 秒提交一题；包含已做题，整书循环，时间归零停止。' + perturbText : minutes + '分钟做' + count + '道练习，平均每道 ' + (minutes * 60 / count).toFixed(1) + ' 秒；先填，到时间再提交。跳转失败最多扣10秒，剩余时间再平分。' + perturbText : '请输入总分钟数和练习数。';
+    const each = minutes > 0 && count > 0 ? Math.round(minutes * 60 / count) : 0;
+    const perturbText = perturb ? ' 另加 0–' + (Number(ui('auto-perturb-seconds').value) || 0) + ' 秒。' : '';
+    ui('auto-preview').textContent = each ? (repeating ? minutes + ' 分钟循环，约每 ' + each + ' 秒一题。' : minutes + ' 分钟，' + count + ' 题，约每题 ' + each + ' 秒。') + perturbText : '先填分钟数和题数。';
     updateTimerMetrics();
   }
   function assertAutoContext(task) {
@@ -3766,7 +4001,7 @@ textarea,select,input[type=number]{width:100%;font-family:inherit;font-size:12px
   }
   function updateDataNote(done) {
     const matched = COURSE_TASKS.filter(task => done.has(taskKey(task.path, task.book))).length;
-    const text = '本地标记已提交：' + matched + '道（含手动标记）；教程3已收录Unit 1—6（部分分组题待核实）。';
+    const text = '已标记 ' + matched + ' 道';
     if (ui('data-note').textContent !== text) ui('data-note').textContent = text;
     const legacy = sharedRead(SUBMITTED_KEY, []);
     const owner = sharedRead(LEGACY_OWNER_KEY, null)?.key || '';
@@ -3775,13 +4010,14 @@ textarea,select,input[type=number]{width:100%;font-family:inherit;font-size:12px
       ? '当前登录：' + accountIdentity.school + '｜' + (accountIdentity.student ? '学号 ' + accountIdentity.student : '账号编号 ' + accountIdentity.appUserId)
       : '当前登录账号：学校和学号尚未识别';
     ui('account-note').textContent = accountIdentity
-      ? '提交记录按当前账号隔离。' + (owner && owner !== accountIdentity.key ? '旧版记录已归属其他账号。' : unclaimed ? '另有 ' + unclaimed + ' 条旧版记录待认领。' : '')
-      : '账号尚未识别；旧版记录仍在本机，识别后可认领，当前不显示标绿。';
+      ? (owner && owner !== accountIdentity.key ? '旧记录属于另一个账号。' : unclaimed ? '有 ' + unclaimed + ' 条旧记录可认领。' : '')
+      : '账号还没识别，先不标绿。';
     ui('bind-account').hidden = window.location.hostname !== 'ucontent.unipus.cn';
     ui('bind-account').disabled = !lastPlayerIdentity?.appUserId;
-    ui('bind-account').textContent = playerBinding(lastPlayerIdentity) ? '修改账号绑定' : '绑定学校和学号';
+    ui('bind-account').textContent = playerBinding(lastPlayerIdentity) ? '改绑定' : '绑定学号';
     ui('claim-legacy').disabled = !accountIdentity?.student || !accountIdentity?.school || /^学校(编号|待确认)/.test(accountIdentity.school) || !unclaimed || !!owner && owner !== accountIdentity.key;
-    ui('claim-legacy').textContent = unclaimed ? '认领旧版提交记录（' + unclaimed + '条）' : '没有待认领的旧记录';
+    ui('claim-legacy').hidden = !unclaimed;
+    ui('claim-legacy').textContent = unclaimed ? '认领旧记录（' + unclaimed + '条）' : '认领旧记录';
     return matched;
   }
   ui('claim-legacy').onclick = run(async () => {
@@ -3882,11 +4118,31 @@ textarea,select,input[type=number]{width:100%;font-family:inherit;font-size:12px
     }
   }, true);
   ui('detect').onclick = run(async () => detectTask());
-  const jumpErrorOptions = { alertOnError: true, actionName: '跳转', errorHint: '请查看当前网页及上面的失败原因。可手动打开对应练习后，点“记住当前页位置”，再尝试跳转。' };
+  const jumpErrorOptions = { alertOnError: true, actionName: '跳转', errorHint: '请查看当前网页及上面的失败原因。可手动打开对应练习后，点“记住当前位置”，再尝试跳转。' };
   ui('jump').onclick = run(async () => { const task = selectedTask(); const result = await jumpToTask(task); saveNavigationResult(task, null); status(result); }, jumpErrorOptions);
+  ui('locate-current').onclick = () => {
+    const row = ui('task-tree').querySelector('.task-row.current');
+    const unit = ui('task-tree').querySelector('details.unit.unit-current');
+    if (!row && !unit) { status('还没识别到当前页，列表没法定位。'); return; }
+    scrollTaskIntoView(row || unit);
+  };
   ui('jump-check-unit').onclick = run(() => checkTaskJumps('unit'));
   ui('jump-check-book').onclick = run(() => checkTaskJumps('book'));
   ui('jump-check-stop').onclick = () => { if (jumpCheckState.running) { jumpCheckState.cancelled = true; ui('jump-check-results').textContent = '正在停止跳转检查……\n' + ui('jump-check-results').textContent; } };
+  ui('repair-current').onclick = run(async () => {
+    const task = selectedTask();
+    const key = taskKey(task.path, task.book);
+    if (!navigationFailures(taskBook(task))[key]) throw new Error('先在待修复里点一道跳不过去的题。');
+    const saved = saveCurrentTaskRoute(task);
+    try {
+      const opened = await jumpToTask(task);
+      saveNavigationResult(task, null);
+      status(saved + '\n再试跳转成功，已从待修复去掉。\n' + opened);
+    } catch (error) {
+      saveNavigationResult(task, error);
+      throw new Error('位置已记住，但再试仍失败：' + (error.message || error));
+    }
+  }, { alertOnError: true, actionName: '修复跳转' });
   ui('bind-route').onclick = run(async () => { status(saveCurrentTaskRoute(selectedTask())); });
   ui('task').onchange = run(async () => {
     paintTaskOptions();
@@ -3904,7 +4160,7 @@ textarea,select,input[type=number]{width:100%;font-family:inherit;font-size:12px
     const submitted = await clickSubmit(message => status(filled + "\n" + message));
     const pageSaved = !!savedTaskRoute(task);
     const remembered = pageSaved && accountIdentity?.key === accountKey && rememberSubmitted(task);
-    status(`${filled}\n${submitted}${remembered ? '\n这道题已记住，目录里标成绿色。' : pageSaved ? '\n提交了，但这台浏览器没有记住。' : '\n已提交。没点过「记住当前页位置」，没有标绿，也没有记入已提交。'}`);
+    status(`${filled}\n${submitted}${remembered ? '\n这道题已记住，目录里标成绿色。' : pageSaved ? '\n提交了，但这台浏览器没有记住。' : '\n已提交。没点过「记住当前位置」，没有标绿，也没有记入已提交。'}`);
   }, { alertOnError: true, actionName: '填写并提交' });
   ui('submit-top').onclick = () => ui('submit-course').click();
   ui('submit-only').onclick = run(async () => {
@@ -3917,6 +4173,6 @@ textarea,select,input[type=number]{width:100%;font-family:inherit;font-size:12px
     const submitted = await clickSubmit(status);
     const pageSaved = !!(task && savedTaskRoute(task));
     const remembered = pageSaved && accountIdentity?.key === accountKey ? rememberSubmitted(task) : false;
-    status(submitted + (remembered ? '\n当前实际练习已标绿。' : pageSaved ? '\n提交已确认，但本浏览器未记住标记。' : task ? '\n已提交。没点过「记住当前页位置」，没有标绿，也没有记入已提交。' : '\n当前练习未唯一识别，没有更改任何题的标记。'));
+    status(submitted + (remembered ? '\n当前实际练习已标绿。' : pageSaved ? '\n提交已确认，但本浏览器未记住标记。' : task ? '\n已提交。没点过「记住当前位置」，没有标绿，也没有记入已提交。' : '\n当前练习未唯一识别，没有更改任何题的标记。'));
   }, { alertOnError: true, actionName: '仅提交' });
 })();
